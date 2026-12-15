@@ -97,6 +97,12 @@ class Offsets:
     iv_account_id: int
     iv_initialized: int
     iv_attribute_vector: int        # m_AttributeList + CAttributeList.m_Attributes
+    # Trạng thái trận — dump 2026-12-08 (build 14201). uint8/bool, không phải int32.
+    m_lifeState: int                # C_BaseEntity — 0 sống, 1 đang chết, >=2 chết
+    m_iPendingTeamNum: int          # CCSPlayerController — phe sẽ sang, trước pawn
+    m_bPawnIsAlive: int             # CCSPlayerController — còn sống kể cả khi pawn nhấp nháy
+    m_bTeamIntroPeriod: int         # C_CSGameRules — cutscene intro đội
+    m_bSwitchingTeamsAtRoundReset: int  # C_CSGameRules — đổi phe cuối round
 
 
 def _download(url: str, cache_path: str) -> dict:
@@ -116,6 +122,14 @@ def _download(url: str, cache_path: str) -> dict:
         raise RuntimeError(
             f"Không tải được offset từ {url} và cũng không có cache. Chi tiết: {exc}"
         ) from exc
+
+
+def _field_or(classes: dict, class_name: str, field: str, fallback: int) -> int:
+    """Field dump mới. Cache schema cũ thiếu key thì dùng số dump 2026-12-08."""
+    try:
+        return int(classes[class_name]["fields"][field])
+    except (KeyError, TypeError, ValueError):
+        return fallback
 
 
 def _field(classes: dict, class_name: str, field: str) -> int:
@@ -225,6 +239,19 @@ def load(force_refresh: bool = False) -> Offsets:
         iv_account_id=int(iv.get("m_iAccountID", int(iv["m_iItemIDLow"]) + 4)),
         iv_initialized=int(iv["m_bInitialized"]),
         iv_attribute_vector=iv_attr_vector,
+        m_lifeState=_field_or(classes, "C_BaseEntity", "m_lifeState", 0x354),
+        m_iPendingTeamNum=_field_or(
+            classes, "CCSPlayerController", "m_iPendingTeamNum", 0x850,
+        ),
+        m_bPawnIsAlive=_field_or(
+            classes, "CCSPlayerController", "m_bPawnIsAlive", 0x934,
+        ),
+        m_bTeamIntroPeriod=_field_or(
+            classes, "C_CSGameRules", "m_bTeamIntroPeriod", 0xF0C,
+        ),
+        m_bSwitchingTeamsAtRoundReset=_field_or(
+            classes, "C_CSGameRules", "m_bSwitchingTeamsAtRoundReset", 0xD85,
+        ),
     )
 
 

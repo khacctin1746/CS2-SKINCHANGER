@@ -289,6 +289,54 @@ def _read_engine_signon(mem: Memory) -> tuple[int, bool, int, int]:
         return 0, False, 0, -1
 
 
+_BG_OFF_CACHE: int = 0
+
+
+def read_background_map(mem: Memory) -> bool | None:
+    """True = map nền (menu / sảnh). None = offset không đọc được, đừng đoán.
+
+    Dump 2026-12-08: engine2 dwNetworkGameClient_isBackgroundMap = 0x2C143F,
+    cộng vào NetworkGameClient giống signOnState. Signon FULL một mình
+    không phân biệt sảnh với trận — menu cũng là một map.
+    """
+    global _BG_OFF_CACHE
+    try:
+        _base, loaded, net_client, _signon = _read_engine_signon(mem)
+        if not loaded or not net_client:
+            return None
+        if not _BG_OFF_CACHE:
+            raw = _load_offsets_json()
+            if not raw:
+                return None
+            _BG_OFF_CACHE = int(
+                raw.get("engine2.dll", {}).get("dwNetworkGameClient_isBackgroundMap", 0) or 0
+            )
+        if not _BG_OFF_CACHE:
+            return None
+        addr = int(net_client) + _BG_OFF_CACHE
+        if not mem.is_readable(addr, 1):
+            return None
+        return mem.read_bytes(addr, 1)[0] != 0
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def read_rules_flag(mem: Memory, field_off: int) -> bool:
+    """Một bool trên CCSGameRules (intro cutscene, đang đổi phe cuối round)."""
+    if not field_off:
+        return False
+    rules = _read_game_rules(mem)
+    if not rules:
+        return False
+    addr = int(rules) + int(field_off)
+    if not mem.is_readable(addr, 1):
+        return False
+    try:
+        return mem.read_bytes(addr, 1)[0] != 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def read_signon_quick(mem: Memory) -> int:
     """Chỉ signon state — nhẹ, gọi mỗi tick menu→trận."""
     try:

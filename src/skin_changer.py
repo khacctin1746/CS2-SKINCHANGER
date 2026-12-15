@@ -520,8 +520,21 @@ def run(
                 )
             last_active_weapon = hold_stable
 
-        # PHASE chi tiết theo signon (menu → tìm trận → loading → hub → match).
-        if in_match:
+        # PHASE: map nền = sảnh dù signon FULL. Intro = cutscene đội.
+        bg_map = False
+        team_intro = False
+        try:
+            from player_diag import read_background_map
+            bg_map = read_background_map(mem) is True
+        except Exception:  # noqa: BLE001
+            bg_map = False
+        if nerv_runner is not None:
+            team_intro = bool(getattr(nerv_runner, "_team_intro", False))
+        if bg_map and not in_match:
+            phase = "lobby"
+        elif in_match and team_intro:
+            phase = "intro"
+        elif in_match:
             phase = "match"
         elif pawn and signon >= 6:
             phase = "hub"

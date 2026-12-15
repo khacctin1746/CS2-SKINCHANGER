@@ -343,11 +343,13 @@ class DLLRenderBackend:
 
     def set_body_group(
         self, pawn: int, *, wait: bool = True, force: bool = False, team: int = 0,
+        arms: int = 0,
     ) -> bool:
         """Gọi SetBodyGroup trên pawn — refresh model găng (game thread).
 
         force=False: cùng pawn thì DLL không gọi game (respawn DM).
-        force=True + team khác lần body trước: DLL chỉ set group 1, không 0→1.
+        force=True + team khác: pawn chỉ set group 1. Arms (viewmodel tay)
+        mới được 0→1 — đó là model first-person.
         team: 2 hoặc 3, ghi vào subclass_def để DLL biết phe.
         """
         if not self._hook_ok or not pawn:
@@ -364,8 +366,8 @@ class DLLRenderBackend:
             # Sync Body giữ GIL = tụt FPS + Q trễ (audit P19) — chặn ngắn thôi.
             self.wait_idle(0.05)
             ok = self._ipc.request_rebuild(
-                pawn, mesh_mask=0, hud_weapon=0, rebuild_mode=3, timeout=0.6,
-                subclass_def=int(team) & 0xFF, force_body=force,
+                pawn, mesh_mask=0, hud_weapon=int(arms or 0), rebuild_mode=3,
+                timeout=0.6, subclass_def=int(team) & 0xFF, force_body=force,
             )
             try:
                 import event_trace
@@ -374,7 +376,7 @@ class DLLRenderBackend:
                 pass
             return ok
         ok = self._ipc.request_rebuild_async(
-            pawn, mesh_mask=0, hud_weapon=0, rebuild_mode=3,
+            pawn, mesh_mask=0, hud_weapon=int(arms or 0), rebuild_mode=3,
             subclass_def=int(team) & 0xFF, force_body=force,
         )
         try:

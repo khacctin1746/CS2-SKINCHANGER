@@ -143,6 +143,93 @@ def read_team_num(mem: Memory, off: Offsets, pawn: int) -> int:
     return team_out
 
 
+def _u8(mem: Memory, addr: int) -> int:
+    if addr < 0x10000 or not mem.is_readable(addr, 1):
+        return -1
+    try:
+        return mem.read_bytes(addr, 1)[0]
+    except Exception:  # noqa: BLE001
+        return -1
+
+
+def local_controller(mem: Memory, off: Offsets) -> int:
+    """Controller local — một lần deref, không scan entity list."""
+    try:
+        ctrl = int(mem.read_ptr(mem.client_base + off.dwLocalPlayerController) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+    return ctrl if ctrl >= 0x10000 else 0
+
+
+def read_pending_team(mem: Memory, off: Offsets, ctrl: int = 0) -> int:
+    """Phe đang chuyển (m_iPendingTeamNum). 0 nếu chưa chuyển hoặc không đọc được.
+
+    Pawn m_iTeamNum đứng yên suốt cutscene đổi phe. Pending trên controller
+    đổi ngay — đó là CT/T thật lúc intro.
+    """
+    off_p = int(getattr(off, "m_iPendingTeamNum", 0) or 0)
+    if not off_p:
+        return 0
+    if not ctrl:
+        ctrl = local_controller(mem, off)
+    if not ctrl:
+        return 0
+    team = _u8(mem, ctrl + off_p)
+    return team if team in _MATCH_TEAMS else 0
+
+
+def read_side(
+    mem: Memory, off: Offsets, pawn: int, *, background: bool | None = None,
+) -> int:
+    """2 = T, 3 = CT, 0 = không ở phe trận (sảnh / chưa spawn).
+
+    Map nền (menu) không phải phe. Pending thắng pawn khi hai bên khác nhau.
+    """
+    if background is True:
+        return 0
+    pawn_team = 0
+    if pawn:
+        try:
+            pawn_team = int(read_team_num(mem, off, pawn) or 0)
+        except Exception:  # noqa: BLE001
+            pawn_team = 0
+    pending = read_pending_team(mem, off)
+    if pending in _MATCH_TEAMS and pending != pawn_team:
+        return pending
+    if pawn_team in _MATCH_TEAMS:
+        return pawn_team
+    return pending if pending in _MATCH_TEAMS else pawn_team
+
+
+def pawn_life_dead(mem: Memory, off: Offsets, pawn: int, ctrl: int = 0) -> bool | None:
+    """True = chết hoặc đang chết. False = controller xác nhận còn sống.
+
+    None = không đọc được cờ — caller giữ logic HP cũ.
+    m_bPawnIsAlive sống sót khi con trỏ pawn biến mất một tick (không phải chết).
+    m_lifeState >= 1 là chết dù HP chưa kịp về 0.
+    """
+    if not ctrl:
+        ctrl = local_controller(mem, off)
+    alive_off = int(getattr(off, "m_bPawnIsAlive", 0) or 0)
+    life_off = int(getattr(off, "m_lifeState", 0) or 0)
+    if ctrl and alive_off:
+        flag = _u8(mem, ctrl + alive_off)
+        if flag == 0:
+            return True
+        if flag == 1:
+            if pawn and life_off:
+                state = _u8(mem, pawn + life_off)
+                if state >= 2:
+                    return True
+            return False
+    if pawn and life_off:
+        state = _u8(mem, pawn + life_off)
+        if state < 0:
+            return None
+        return state != 0
+    return None
+
+
 def invalidate_team_cache(pawn: int = 0) -> None:
     if pawn:
         _TEAM_CACHE.pop(pawn, None)

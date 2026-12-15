@@ -134,6 +134,9 @@ _HUB_PREPARE_MAX_SEC = 30.0
 # Vào trận: mode6/UpdateSkin ngay spawn-wait = treo FSN (log 003154). Chờ settle.
 # Non-inv: 0.45s. Inventory (Andromeda FSN): ~1–2 frame đủ — SOC đã paint.
 _IPC_AFTER_SPAWN_SEC = 0.12  # B10 — giảm flash default 450ms
+# Viewmodel vừa spawn: SetMesh trên HUD rồi chết ngay = client chết lúc teardown
+# (log 200502: mode2 hud 160ms sau respawn, chết liên tiếp, cs2_exit).
+_HUD_MESH_AFTER_LIFE_SEC = 0.40
 _IPC_AFTER_SPAWN_INV_SEC = 0.05
 # Dao VM settle: luôn chờ deploy. HUD sẵn + SetModel 0ms = crash rút dao (182625).
 _KNIFE_VM_SETTLE_INV_SEC = 0.0
@@ -334,6 +337,10 @@ class NervSkinRunner:
         self._inv_skin_queued: set[int] = set()  # queued once — never spam trigger_inv
 
         self.m_last_team = 0
+        self._background_map = False  # menu/sảnh — map nền, không phải trận
+        self._team_intro = False  # cutscene intro hoặc đang đổi phe cuối round
+        self._visual_hold_until = 0.0  # chưa UpdateSkin/SetModel (intro vừa hết / vừa vào trận)
+        self._inv_quiet_until = 0.0  # rời trận: đừng CreateEconItem lúc map đang tháo
         self._steam_log_once: set[int] = set()
         # Cache def_index theo weapon ptr (TTL ngắn) — _read_def bị gọi cho mọi
         # weapon mỗi tick 50ms, mỗi lần 2–6 syscall RPM. Def của 1 entity chỉ đổi
@@ -467,6 +474,8 @@ class NervSkinRunner:
         self._glove_body_sends = 0  # số lần mode3 đã gửi life này
         self._glove_body_confirm_pawn = 0  # pawn chờ FSN xác nhận mode3 (S7)
         self._glove_body_confirm_tries = 0  # số lần mode3 bị DLL bỏ (cap 2)
+        self._glove_body_fsn_ok = False  # True chỉ sau FSN nhận mode3, không phải lúc enqueue
+        self._kg_glove_attr_tries = 0  # mode4 găng, tối đa 2 lần / phe khi tắt súng
         self._glove_body_quiet_until = 0.0  # chặn Body sau dao SetModel
         # Cross-life: chống spam mode3 mỗi DM respawn (cùng pawn).
         self._last_glove_body_at = 0.0
@@ -922,6 +931,11 @@ class NervSkinRunner:
         self._knife_setmodel_queued = 0
         self._knife_hud_ptr.clear()
         self._knife_model_done_def = 0
+        self._glove_body_fsn_ok = False
+        self._kg_glove_attr_tries = 0
+        self._kg_glove_attr_key = None
+        self._glove_attr_cache.clear()
+        self._kg_reapply_key = None
         self._soc_pub_sig = None
         if why:
             app_log.info(f"Nerv KG team invalidate: {why}")
@@ -1287,6 +1301,10 @@ class NervSkinRunner:
             except Exception:  # noqa: BLE001
                 switch_dt = min(switch_dt, 3.0)
         life_dt = (now - self._life_alive_at) if self._life_alive_at else 0.0
+        # Intro và ~0.45s sau intro/vào trận: viewmodel vừa tạo. UpdateSkin lúc
+        # này trả về rồi client chết ~6s sau (log 191732 intro_end life_ms 1).
+        if self._team_intro or now < self._visual_hold_until:
+            return False
         event_trace.mark("trigger")
         if _is_knife_def(def_i, self.knife_defs):
             # IPC đang SetModel/Body — skip, đừng KNIFE.trigger mỗi frame (182625).
@@ -1305,9 +1323,15 @@ class NervSkinRunner:
             did = False
             if self._knife_needs_memory(weapon, team):
                 if self._knife_glove_only():
+                    # Paint còn 0 tới khi mode2 chạy. Không được xóa finish
+                    # mỗi trigger — đó là vòng SetModel (log 210326).
                     self._knife_dll_pending = weapon
-                    self._knife_finish_pending = 0
-                    self._knife_mode2_sent = False
+                    if (
+                        self._knife_finish_pending == weapon
+                        or int(getattr(self, "_knife_setmodel_queued", 0) or 0) == weapon
+                    ):
+                        self._hold_triggered_weapon = weapon
+                        return bool(self._try_knife_dll_once(pawn, weapon))
                 else:
                     did = self._apply_knife_immediate(pawn, weapon, steam_id, team) or did
             self._knife_dll_pending = weapon
@@ -1621,7 +1645,10 @@ class NervSkinRunner:
                     pass
             self._glove_post_load_pending = False
             self._glove_require_knife = False
-            self._glove_team_fresh = False
+            # KG: giữ team_fresh tới khi FSN xác nhận mode3. Xóa ở đây thì
+            # flush force=False, cùng pawn = no-op, găng kẹt mặc định.
+            if not self._knife_glove_only():
+                self._glove_team_fresh = False
             self._glove_init_done = True
             self._glove_bootstrapped = True
             self._glove_phase = "done"
@@ -1765,7 +1792,7 @@ class NervSkinRunner:
                 self._glove_body_ok = False
                 self._glove_body_sends = 0
             if team_fresh and not skip_body:
-                self._glove_body_ready_at = time.time()
+                self._glove_body_ready_at = time.time() + 0.70
                 self._team_glove_attr_at = time.time()
                 self._team_knife_gate_until = (
                     time.time() + _TEAM_KNIFE_AFTER_GLOVE_SEC
@@ -2305,6 +2332,8 @@ class NervSkinRunner:
         """
         if _DISABLE_GUN_DLL_REBUILD or self._gun_dll_memory_only:
             return False
+        if self._team_intro:
+            return False
         if not self._dll_ops_allowed():
             return False
         if time.time() < self._gun_dll_block_until:
@@ -2330,6 +2359,8 @@ class NervSkinRunner:
     def _gun_dll_allowed_held(self) -> bool:
         """Súng ĐANG CẦM: trigger sau spawn settle — không chờ găng/Body."""
         if _DISABLE_GUN_DLL_REBUILD or self._gun_dll_memory_only:
+            return False
+        if self._team_intro:
             return False
         if not self._dll_ops_allowed():
             return False
@@ -2826,6 +2857,7 @@ class NervSkinRunner:
             if keep_soc:
                 self._inventory_ui_injected = True
         self._in_match = False
+        self._inv_quiet_until = time.time() + 3.5
         try:
             from entities import invalidate_local_player_cache
             invalidate_local_player_cache()
@@ -2951,6 +2983,7 @@ class NervSkinRunner:
         self._glove_wait_weapons_since = 0.0
         self._glove_body_quiet_until = 0.0
         self.m_last_team = 0
+        self._team_intro = False
         until = time.time() + _LEAVE_MATCH_QUIET_SEC
         self._dll_quiet_until = until
         self._regen_blocked_until = until
@@ -3068,7 +3101,10 @@ class NervSkinRunner:
         # Body vừa bay: chờ IPC/FSN ngắn trước SetModel (tránh crash rút dao).
         # Attr/pulse only (DM cùng pawn): 0 delay.
         if body_just_sent:
-            self._knife_after_body_until = time.time() + _KG_KNIFE_AFTER_BODY_SEC
+            # Đổi phe: set 0 frame này, set 1 frame sau. Dao phải chờ hết
+            # cửa đó, nếu không SetModel đè lên lúc game đang đọc lại găng.
+            delay = 0.45 if self._glove_team_fresh else _KG_KNIFE_AFTER_BODY_SEC
+            self._knife_after_body_until = time.time() + delay
         else:
             self._knife_after_body_until = 0.0
         if why:
@@ -3091,42 +3127,62 @@ class NervSkinRunner:
             return True
         if not pawn or not _pawn_alive(self.mem, self.off, pawn):
             return False
-        self._team_knife_gate_until = 0.0
-        self._glove_body_quiet_until = 0.0
-        self._glove_post_load_at = 0.0
-        self._glove_body_ready_at = 0.0
+        # Lane găng: không kéo timer về 0 và không mở dao lúc vừa enqueue.
+        # Log 210326: body + kg_ready cùng ms, rồi 52 lần SetModel, 0 lần UpdateSkin.
         already_body = self._glove_body_done_on_pawn(pawn)
-        if already_body and self._glove_init_done:
+        if (
+            already_body
+            and self._glove_init_done
+            and not self._glove_team_fresh
+            and not self._glove_body_pending
+            and not self._glove_body_confirm_pawn
+        ):
             self._kg_mark_gloves_ready(why="already_on_pawn")
             return True
-        if not self._glove_post_load_pending and not self._glove_body_pending:
+        if (
+            not self._glove_post_load_pending
+            and not self._glove_body_pending
+            and not self._glove_body_fsn_ok
+        ):
             self._force_glove_body_once = not already_body
-            self._glove_team_fresh = not already_body
             if not already_body:
+                self._glove_team_fresh = True
                 self._glove_body_ok = False
                 self._glove_body_sends = 0
+                self._glove_body_fsn_ok = False
             self._schedule_glove_post_load(require_knife=False)
-            self._glove_post_load_at = 0.0
+            if self._glove_team_fresh:
+                self._glove_post_load_at = max(
+                    float(self._glove_post_load_at or 0.0),
+                    time.time() + 0.35,
+                )
         try:
             self._tick_glove_post_load(pawn, steam_id)
         except Exception:  # noqa: BLE001
             pass
-        body_sent = False
-        if self._glove_body_pending:
-            self._glove_body_ready_at = 0.0
-            self._glove_body_quiet_until = 0.0
-            try:
-                body_sent = bool(self._flush_glove_body(pawn))
-            except Exception:  # noqa: BLE001
-                body_sent = False
         if (
-            self._glove_body_done_on_pawn(pawn)
-            or self._glove_body_ok
-            or (self._glove_init_done and not self._glove_body_pending)
+            self._glove_body_pending
+            and time.time() >= float(self._glove_body_ready_at or 0.0)
         ):
-            self._kg_mark_gloves_ready(
-                why="body_or_attr", body_just_sent=bool(body_sent),
-            )
+            try:
+                self._flush_glove_body(pawn)
+            except Exception:  # noqa: BLE001
+                pass
+        if (
+            self._glove_body_fsn_ok
+            and not self._glove_team_fresh
+            and not self._glove_body_pending
+            and not self._glove_body_confirm_pawn
+        ):
+            self._kg_mark_gloves_ready(why="body_fsn", body_just_sent=False)
+            return True
+        # Body fail vài lần: vẫn mở dao. Không để găng kẹt chặn cả dao.
+        if (
+            int(self._glove_body_confirm_tries or 0) >= 3
+            and not self._glove_body_pending
+            and not self._glove_body_confirm_pawn
+        ):
+            self._kg_mark_gloves_ready(why="body_gave_up", body_just_sent=False)
             return True
         return False
 
@@ -4060,6 +4116,13 @@ class NervSkinRunner:
             return False
         if not _pawn_alive(self.mem, self.off, pawn):
             return False
+        # Chưa đụng viewmodel trong 0.40s đầu mỗi life. Chết liên tục lúc HUD
+        # vừa SetMesh = crash teardown (log 200502).
+        if (
+            self._life_started_at
+            and (time.time() - self._life_started_at) < _HUD_MESH_AFTER_LIFE_SEC
+        ):
+            return False
         # Súng cầm tay thắng Body — hủy mode3 nếu đang chiếm IPC (flash default).
         if held:
             self._yield_ipc_for_held(why="gun_render")
@@ -4081,12 +4144,10 @@ class NervSkinRunner:
         else:
             self._defer_glove_body_for_held()
         # Mask tự nhiên: legacy=2, composite=1 (ép 1 + overlay sai = UV lộn).
+        # Không ghi m_MeshGroupMask từ thread này. Ghi trước làm SetMeshGroupMask
+        # trên game thread thấy mask đã đúng và bỏ rebuild — da chỉ còn ở súng
+        # vứt đất. DLL đảo mask rồi đặt lại sau UpdateSkin.
         mask = _gun_mesh_mask(job.info.paint_kit)
-        set_mesh_group_mask(self.mem, job.weapon, mask)
-        # Viewmodel đang deploy (owner chưa gắn) — ghi mesh ngoài game thread
-        # rồi UpdateSkin ngay sau = treo FSN (log 023326).
-        if hud and hud_owner_entity(self.mem, self.off, hud) == job.weapon:
-            set_mesh_group_mask(self.mem, hud, mask)
         # SOC loadout không điền CUtlVector trên entity. UpdateSkin thiếu attr
         # = material default (log 174649: mode2 paint=456/832, 0 lần AttrInject súng).
         # Spawn quá sớm: KHÔNG UpdateSkin không-attr (cháy slot 250ms + DONE mãi).
@@ -4474,11 +4535,23 @@ class NervSkinRunner:
             self._life_settled_at = 0.0
             return False
 
+        # Đổi phe ngay khi pending/pawn khác phe đang áp — không chờ 2.5s.
+        side_now = self._live_side(pawn)
+        if (
+            side_now in _MATCH_TEAMS
+            and self.m_last_team in _MATCH_TEAMS
+            and side_now != self.m_last_team
+        ):
+            self._clear_andromeda_soc()
+            self._soc_pub_sig = None
+            self._life_settled_at = 0.0
+            return False
+
         # Đổi phe — 2.5s/lần (trước 0.5s gây spike đều).
         if (now - self._quiet_team_at) >= 2.5:
             self._quiet_team_at = now
             try:
-                t = int(read_team_num(self.mem, self.off, pawn) or 0)
+                t = side_now if side_now else int(read_team_num(self.mem, self.off, pawn) or 0)
             except Exception:  # noqa: BLE001
                 t = 0
             if t in _MATCH_TEAMS:
@@ -4650,12 +4723,21 @@ class NervSkinRunner:
             meta["kg_wake_knife"] = True
             event_trace.emit("LIFE", "kg_wake_unfinished", w=aw0)
             return False
+        # Đổi phe ngay (pending team), không chờ gap 5s của hard-idle.
+        side_now = self._live_side(pawn)
+        if (
+            side_now in _MATCH_TEAMS
+            and self.m_last_team in _MATCH_TEAMS
+            and side_now != self.m_last_team
+        ):
+            self._kg_invalidate_team_cosmetics(why=f"idle {self.m_last_team}→{side_now}")
+            return False
         # Đổi phe / leave — thưa khi đang chơi; nhanh khi mất active (thoát hub).
         check_gap = 0.35 if not aw0 else 5.0
         if (now - self._quiet_team_at) >= check_gap:
             self._quiet_team_at = now
             try:
-                t = int(read_team_num(self.mem, self.off, pawn) or 0)
+                t = side_now if side_now else int(read_team_num(self.mem, self.off, pawn) or 0)
             except Exception:  # noqa: BLE001
                 t = 0
             if t in _MATCH_TEAMS:
@@ -4684,7 +4766,13 @@ class NervSkinRunner:
                 d0 = 0
             if d0 and (_is_knife_def(d0, self.knife_defs) or d0 in (42, 59)):
                 # Round mới / HUD mới: đừng kẹt hard-idle với FP dao default.
+                # Chỉ một lần mỗi (weapon, phe). Lặp mỗi tick khi def vẫn 42
+                # = SetModel storm (log 210326: 52 mode1, 0 mode2, rồi crash).
                 if d0 in (42, 59):
+                    key = (int(aw0), int(self.m_last_team or 0))
+                    if getattr(self, "_kg_reapply_key", None) == key:
+                        return True
+                    self._kg_reapply_key = key
                     self._life_settled_at = 0.0
                     self._knife_dll_done_weapons.discard(aw0)
                     self._knife_setmodel_done.discard(aw0)
@@ -4787,7 +4875,11 @@ class NervSkinRunner:
             self._pulse_glove_reapply(pawn)
         except Exception:  # noqa: BLE001
             pass
-        if self._knife_glove_only() and not self._kg_gloves_ready:
+        if (
+            self._knife_glove_only()
+            and not self._kg_gloves_ready
+            and not self._glove_team_fresh
+        ):
             self._kg_mark_gloves_ready(why=f"skip_{why}")
         event_trace.emit(
             "GLOVE", "body_skip_debounce",
@@ -4800,6 +4892,11 @@ class NervSkinRunner:
     def _queue_glove_body(self) -> None:
         self._glove_body_pending = True
         self._glove_body_queued_at = time.time()
+        # Đổi phe liên tục: chờ phe đứng yên. Body ngay = găng đúng nháy một
+        # frame rồi game ghi lại găng mặc định đè lên.
+        if self._glove_team_fresh:
+            self._glove_body_ready_at = time.time() + 0.70
+            return
         # Chỉ dao+găng: Body ngay — găng phải xong trước dao, không arms-settle delay.
         if self._knife_glove_only():
             self._glove_body_ready_at = time.time()
@@ -4839,6 +4936,7 @@ class NervSkinRunner:
         self._glove_body_confirm_pawn = 0
         if self._dll_last_apply_ok():
             self._glove_team_fresh = False
+            self._glove_body_fsn_ok = True
             return
         # DLL bỏ mode3 — nudge đổi phe được thử thêm (0xFB không gọi game).
         # Không xóa latch pawn: xóa = respawn sau đó GameAlloc lại.
@@ -4863,6 +4961,8 @@ class NervSkinRunner:
 
     def _flush_glove_body(self, pawn: int) -> bool:
         self._confirm_glove_body_async(pawn)
+        if self._team_intro or time.time() < self._visual_hold_until:
+            return False
         if not self._glove_body_pending or not pawn:
             return False
         # Leave / pawn lệch tick: tuyệt đối không mode3 (crash 140034).
@@ -4956,7 +5056,45 @@ class NervSkinRunner:
                 self._glove_body_ready_at = now + 0.12
                 return False
             self._pulse_glove_reapply(pawn)
+            info_g = self._glove_info(int(self.m_last_team or 0))
+            if self._glove_team_fresh and info_g:
+                self._write_glove_def_only(pawn, info_g, self._steam_id())
+            # Tắt súng: IPC không còn bị súng giữ. Găng trần vì chưa có
+            # attribute (log 211414: attr chỉ paint dao 415/618). Gắn một
+            # lần cho paint phe này, body ở frame sau — không chồng mode4
+            # với SetModel dao vì dao vẫn đóng tới khi body xong.
+            if self._knife_glove_only() and info_g and int(info_g.paint_kit or 0) > 0:
+                vec = pawn + self.off.m_EconGloves + self.off.iv_attribute_vector
+                paint = int(info_g.paint_kit)
+                if int(self._glove_attr_cache.get(vec, 0) or 0) != paint:
+                    # Đếm theo (phe, paint). Cap 2 cho cả trận làm lần đổi
+                    # về phe cũ không inject (log 211943: CT→T tries=2, T→CT
+                    # không còn kg_attr, găng mất).
+                    key = (int(self.m_last_team or 0), paint)
+                    if getattr(self, "_kg_glove_attr_key", None) != key:
+                        self._kg_glove_attr_key = key
+                        self._kg_glove_attr_tries = 0
+                    tries = int(self._kg_glove_attr_tries or 0)
+                    if tries < 3:
+                        self._kg_glove_attr_tries = tries + 1
+                        ok_attr = apply_glove_nerv(
+                            self.mem, self.off, pawn, info_g, self._steam_id(),
+                            self._glove_attr_cache,
+                            inventory_item_id=self._soc_item_id(
+                                info_g.target_def_index, self.m_last_team,
+                            ),
+                        )
+                        self._glove_body_ready_at = time.time() + 0.20
+                        event_trace.emit(
+                            "GLOVE", "kg_attr",
+                            paint=paint, ok=bool(ok_attr), tries=tries + 1,
+                            team=int(self.m_last_team or 0),
+                        )
+                        if not ok_attr:
+                            self._glove_attr_fail_until = time.time() + 0.8
+                        return False
             # force chỉ khi team_fresh (đổi phe). DM respawn: force=False + skip sớm.
+            # Không truyền arms: 0→1 trên viewmodel tay = găng mặc định.
             body_ok = bool(self.dll.set_body_group(
                 pawn, wait=False, force=bool(self._glove_team_fresh),
                 team=int(self.m_last_team or 0),
@@ -5178,7 +5316,9 @@ class NervSkinRunner:
         aw_now = get_active_weapon(self.mem, self.off, pawn) or 0
         if aw_now and aw_now != job.weapon:
             return False
-        hud = self._resolve_hud_weapon(pawn, job.weapon)
+        # Mode1 chỉ world. Resolve HUD ở đây vừa tốn tick vừa đưa pointer
+        # viewmodel đang đổi vào SetModel (log 210326 hud đổi liên tục).
+        hud = 0 if kg else self._resolve_hud_weapon(pawn, job.weapon)
         if need_hud and not hud:
             return False
         if not kg:
@@ -5279,9 +5419,6 @@ class NervSkinRunner:
         self._inject_knife_attrs(job.weapon, job.info)
         hud = self._resolve_hud_weapon(pawn, job.weapon)
         mask = _mesh_mask(job.info.paint_kit, True)
-        set_mesh_group_mask(self.mem, job.weapon, mask)
-        if hud:
-            set_mesh_group_mask(self.mem, hud, mask)
         # Model dao vừa SetModel: DLL sẽ bỏ mesh/UpdateSkin (0xFB) — chờ warm.
         if time.time() < getattr(self, "_knife_visual_ready_at", 0.0):
             return False
@@ -5297,6 +5434,7 @@ class NervSkinRunner:
         # mode=2 hud=0 = treo FSN (crash 03:13) — đang cầm dao thì hud phải có.
         if _REQUIRE_HUD_AFTER_RESPAWN and not hud:
             return False
+        # Mesh do DLL trên game thread (đảo mask). Ghi field ở đây = vfunc no-op.
         ok = self.dll.rebuild_nerv(
             job.weapon, hud or 0, mask,
             rebuild_mode=2,
@@ -5354,6 +5492,8 @@ class NervSkinRunner:
     def _try_knife_dll_once(self, pawn: int, active_weapon: int) -> bool:
         """Phase A SetModel → Phase B UpdateSkin.
         Jul 8 praise: SetModel dao ưu tiên (không nhường pendR súng)."""
+        if self._team_intro:
+            return False
         if (
             _DISABLE_KNIFE_DLL_REBUILD
             or self._gun_dll_memory_only
@@ -5508,9 +5648,10 @@ class NervSkinRunner:
             self._knife_mode2_sent = False
             return False
         # Gap: finish nhanh; SetModel (59→507) chậm hơn chống churn mỗi Q.
-        # Chỉ dao+găng: 0 gap — dao tách găng, không delay.
+        # Chỉ dao+găng: 0.45s trùng cửa DLL bỏ mode2 ngay sau SetModel.
+        # Gap 0 làm trigger gọi SetModel mỗi tick (log 210326).
         if self._knife_glove_only():
-            gap = 0.0
+            gap = 0.45
         else:
             gap = _KNIFE_SWITCH_GAP if pending_fin else max(_KNIFE_SWITCH_GAP, _KNIFE_SETMODEL_GAP_SEC)
         if gap > 0.0 and time.time() - self._last_knife_apply < gap:
@@ -5531,9 +5672,12 @@ class NervSkinRunner:
                         self._knife_setmodel_queued = 0
                         self._knife_model_done_def = target_def
                     else:
+                        # Mode1 bị bỏ (0xFB). Không rơi xuống SetModel cùng tick.
                         self._knife_finish_pending = 0
                         self._knife_mode2_sent = False
                         self._knife_setmodel_queued = 0
+                        self._knife_fail_until = time.time() + 0.45
+                        return False
                 if knife_w in self._knife_setmodel_done:
                     self._knife_setmodel_at = 0.0
                     self._knife_setmodel_weapon = 0
@@ -5817,14 +5961,18 @@ class NervSkinRunner:
                 self._knife_dll_pending = 0
             return False
         # Chỉ dao+găng: SetModel trước — đừng ghi paint/def memory sớm.
+        # Đừng xóa finish đang chờ mode2 (needs_memory vẫn true vì paint=0).
         if self._knife_glove_only() and weapon not in self._knife_setmodel_done:
+            if (
+                self._knife_finish_pending == weapon
+                or int(getattr(self, "_knife_setmodel_queued", 0) or 0) == weapon
+            ):
+                return False
             self._knife_dll_pending = weapon
-            self._knife_finish_pending = 0
-            self._knife_mode2_sent = False
             self._knife_pending = 0
-            if weapon not in self._knife_setmodel_done:
-                self._knife_dll_done_weapons.discard(weapon)
-                self._knife_model_done_def = 0
+            self._knife_mode2_sent = False
+            self._knife_dll_done_weapons.discard(weapon)
+            self._knife_model_done_def = 0
             app_log.info(
                 f"Nerv dao arm SetModel-first: 0x{weapon:X} "
                 f"def={job.info.target_def_index}",
@@ -6729,6 +6877,13 @@ class NervSkinRunner:
             )
             self._expected_paint[weapon] = job.info.paint_kit
 
+        # HUD vừa tạo: giữ pending, không đốt retry. Mode2 sớm = crash lúc chết.
+        _life_age = (
+            (time.time() - self._life_started_at) if self._life_started_at else 9.0
+        )
+        if _life_age < _HUD_MESH_AFTER_LIFE_SEC:
+            self._spawn_render_at = time.time() + (_HUD_MESH_AFTER_LIFE_SEC - _life_age)
+            return False
         # HUD phải thuộc đúng weapon đang cầm (tránh rebuild entity stale sau respawn).
         if not _pawn_alive(self.mem, self.off, pawn):
             self._spawn_render_at = time.time() + _RENDER_RETRY_GAP_SEC
@@ -6886,12 +7041,71 @@ class NervSkinRunner:
             app_log.warn(f"Nerv freeze watchdog lỗi: {exc}")
             return False
 
+    def _live_side(self, pawn: int) -> int:
+        """2 = T, 3 = CT. Pending team thắng pawn trong cutscene đổi phe."""
+        from entities import read_side
+        try:
+            return int(read_side(self.mem, self.off, pawn) or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _poll_session(self, pawn: int) -> None:
+        """Sảnh / cutscene / đổi phe cuối round — dump 2026-12-08.
+
+        isBackgroundMap = menu. m_bTeamIntroPeriod = cutscene đội.
+        m_bSwitchingTeamsAtRoundReset = đổi phe khi reset round, trước pawn.
+        """
+        from player_diag import read_background_map, read_rules_flag
+        bg = read_background_map(self.mem)
+        self._background_map = bg is True
+        intro = False
+        if not self._background_map:
+            try:
+                intro = read_rules_flag(
+                    self.mem, int(getattr(self.off, "m_bTeamIntroPeriod", 0) or 0),
+                ) or read_rules_flag(
+                    self.mem,
+                    int(getattr(self.off, "m_bSwitchingTeamsAtRoundReset", 0) or 0),
+                )
+            except Exception:  # noqa: BLE001
+                intro = False
+        prev = bool(self._team_intro)
+        self._team_intro = bool(intro)
+        if prev == self._team_intro:
+            return
+        event_trace.emit(
+            "PHASE", "intro" if self._team_intro else "intro_end", pawn=pawn,
+        )
+        if prev and not self._team_intro and self._in_match and not self._death_locked:
+            now_i = time.time()
+            # Cùng tick với intro_end mà UpdateSkin = crash đổi phe (191732).
+            self._visual_hold_until = now_i + 0.45
+            self._life_started_at = now_i
+            self._life_settled_at = 0.0
+            self._rearm_life_like_team_change(why="intro_end", keep_skin_latch=True)
+
     def tick(self, pawn: int, weapons: list[int], *, active_weapon: int = 0) -> dict:
         meta = {"burst": False, "did_update": False, "frames_left": 0, "life_loaded": self._life_loaded}
         self._fast_tick_memo_at = 0.0  # state đổi trong tick — bỏ memo cũ (P25)
         self._tick_weapons = list(weapons) if weapons else []
         self._tick_pawn = int(pawn or 0)
         self._tick_active = int(active_weapon or 0)
+        self._poll_session(pawn)
+        # Map nền + hết phe trận = đã ra sảnh. Không leave khi đang CT/T
+        # (cờ nền đọc lệch không được kéo ra khỏi trận thật).
+        if self._background_map and self._in_match and not self._death_locked:
+            raw_team = 0
+            if pawn:
+                try:
+                    raw_team = int(read_team_num(self.mem, self.off, pawn) or 0)
+                except Exception:  # noqa: BLE001
+                    raw_team = 0
+            if raw_team not in _MATCH_TEAMS:
+                if self._request_leave_match(why="background_map", pawn=pawn or 0):
+                    meta["hub_idle"] = True
+                else:
+                    meta["leave_pending"] = True
+                return meta
 
         # === HUB: ngoài trận — prepare inject rồi deep idle; không apply/IPC ===
         if not self._in_match and not self._death_locked:
@@ -6899,7 +7113,7 @@ class NervSkinRunner:
             t_hub = 0
             if pawn:
                 try:
-                    t_hub = int(read_team_num(self.mem, self.off, pawn) or 0)
+                    t_hub = self._live_side(pawn)
                     entering = t_hub in _MATCH_TEAMS
                 except Exception:  # noqa: BLE001
                     entering = False
@@ -7009,10 +7223,20 @@ class NervSkinRunner:
                 aw0 = int(active_weapon or 0)
                 now_w = time.time()
                 team_wake = False
-                if (now_w - self._quiet_team_at) >= 2.0:
+                side_w = self._live_side(pawn)
+                if (
+                    side_w in _MATCH_TEAMS
+                    and self.m_last_team in _MATCH_TEAMS
+                    and side_w != self.m_last_team
+                ):
+                    self._kg_invalidate_team_cosmetics(
+                        why=f"wait {self.m_last_team}→{side_w}",
+                    )
+                    team_wake = True
+                elif (now_w - self._quiet_team_at) >= 2.0:
                     self._quiet_team_at = now_w
                     try:
-                        t = int(read_team_num(self.mem, self.off, pawn) or 0)
+                        t = side_w if side_w else int(read_team_num(self.mem, self.off, pawn) or 0)
                     except Exception:  # noqa: BLE001
                         t = 0
                     if t in _MATCH_TEAMS:
@@ -7095,6 +7319,17 @@ class NervSkinRunner:
             # Mất pawn giữa trận / khi chết: lock death trước (đừng leave_match
             # — log 185619: hp=0 rồi apply súng mode2 + cancel = crash).
             self._pawn_was_missing = True
+            if (
+                self._in_match
+                and not self._background_map
+                and not self._death_handled
+                and (self._life_loaded or self._last_hp > 0)
+            ):
+                from entities import pawn_life_dead
+                if pawn_life_dead(self.mem, self.off, 0) is False:
+                    # m_bPawnIsAlive còn 1 — con trỏ pawn nhấp nháy, chưa chết.
+                    meta["pawn_blink"] = True
+                    return meta
             if self._in_match and not self._death_handled and (
                 self._life_loaded or self._last_hp > 0
             ):
@@ -7135,6 +7370,11 @@ class NervSkinRunner:
             hp_now = -1
         if hp_now == 0:
             alive = False
+        elif alive and self._in_match and not self._background_map:
+            # HP còn >0 nhưng lifeState/controller đã báo chết (field HP trễ).
+            from entities import pawn_life_dead
+            if pawn_life_dead(self.mem, self.off, pawn) is True:
+                alive = False
         # Missed hp=0 tick (DM chết nhanh): last_hp>0 → gap → hp=100.
         if (
             not alive
@@ -7180,7 +7420,7 @@ class NervSkinRunner:
         # team==0 một mình (flicker) + còn súng → false leave → spawn lại = crash dao.
         if self._in_match and not self._death_locked:
             try:
-                team_early = int(read_team_num(self.mem, self.off, pawn) or 0)
+                team_early = self._live_side(pawn)
             except Exception:  # noqa: BLE001
                 team_early = -1
             self._tick_team_cache = team_early  # tái dùng trong cùng tick
@@ -7307,7 +7547,7 @@ class NervSkinRunner:
             try:
                 team_nw = int(getattr(self, "_tick_team_cache", -999))
                 if team_nw == -999:
-                    team_nw = int(read_team_num(self.mem, self.off, pawn) or 0)
+                    team_nw = self._live_side(pawn)
             except Exception:  # noqa: BLE001
                 team_nw = 0
             if self._in_match and team_nw not in _MATCH_TEAMS:
@@ -7346,7 +7586,7 @@ class NervSkinRunner:
             if cached_t in _MATCH_TEAMS or (cached_t == 0 and self._in_match):
                 team = cached_t
             else:
-                team = int(read_team_num(self.mem, self.off, pawn) or 0)
+                team = self._live_side(pawn)
                 self._tick_team_cache = team
         except Exception:  # noqa: BLE001
             # Đọc team lỗi tạm (RPM fail) KHÔNG phải là rời trận — bật leave
@@ -7477,8 +7717,8 @@ class NervSkinRunner:
                     self._glove_init_done = False
                 if self._knife_glove_only():
                     # Phải xóa DONE — nếu không hard-idle lại trước SetModel team mới.
+                    # Không đánh găng ready ở đây: body phe mới chưa chạy.
                     self._kg_invalidate_team_cosmetics(why="team_plan_b")
-                    self._kg_mark_gloves_ready(why="team_plan_b")
                 elif self._knife_target_changed(prev_team, team):
                     # Dao CT ≠ dao T: giữ setmodel_done = model phe cũ ở lại cả
                     # round (dao vanilla/sai). Chỉ xóa khi target def khác.
@@ -7552,6 +7792,8 @@ class NervSkinRunner:
                 self._glove_body_ok_pawn = 0
                 self._glove_attr_cache.clear()
                 self._glove_attr_fail_until = 0.0
+                self._kg_glove_attr_tries = 0
+                self._kg_glove_attr_key = None
                 self._glove_team_fresh = True
                 self._kg_gloves_ready = False
                 self._schedule_glove_post_load(require_knife=False)
@@ -7582,6 +7824,9 @@ class NervSkinRunner:
 
         if not self._in_match:
             self._in_match = True
+            now_enter = time.time()
+            self._visual_hold_until = now_enter + 0.45
+            self._life_started_at = now_enter
             self._awaiting_respawn = True
             self._life_loaded = False
             self._life_settled_at = 0.0

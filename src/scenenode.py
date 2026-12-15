@@ -21,8 +21,6 @@ _FB_MODEL_STATE = 320
 _FB_MESH_MASK = 520
 _FB_HUD_ARMS = 7640  # C_CSPlayerPawn::m_hHudModelArms (cs2-dumper 14201)
 _M_H_OWNER_ENTITY = 1312
-_DIRTY_ATTR_PTR = 0xD8  # con trỏ "dirty model data" trong m_modelState
-_NODE_RELOAD_HINT = 0x160  # hint reload trên scene node con
 _SN_CHILD = 64
 _SN_SIBLING = 72
 _SN_OWNER = 48
@@ -55,25 +53,20 @@ def _hud_arms_off() -> int:
 
 
 def _write_node_mask(mem: Memory, node: int, mask: int) -> None:
+    """Chỉ ghi m_MeshGroupMask trên scene node.
+
+    Không đi theo con trỏ 'dirty' (modelState+0xD8) và không bật hint reload.
+    Pointer đó sau respawn vẫn rơi vào page ghi được nhưng đã thả — ghi mask
+    vào đó làm hỏng heap, client vẫn render rồi chết 1–4s sau ở full HP
+    (log 181542 mode2 AK life 105ms, log 182220 dao ngay sau SetModel).
+    """
     if not node:
         return
     model_state = node + _model_state_off()
     mesh_off = _mesh_mask_off()
-    try:
-        dirty = mem.read_ptr(model_state + _DIRTY_ATTR_PTR)
-        if dirty and mem.is_writable(dirty + 0x10, 8):
-            mem.write_i64(dirty + 0x10, mask)
-    except Exception:  # noqa: BLE001
-        pass
     if not mem.is_writable(model_state + mesh_off, 8):
         return
-    for _ in range(4):
-        mem.write_i64(model_state + mesh_off, mask)
-    try:
-        if mem.is_writable(node + _NODE_RELOAD_HINT, 4):
-            mem.write_u32(node + _NODE_RELOAD_HINT, 1)
-    except Exception:  # noqa: BLE001
-        pass
+    mem.write_i64(model_state + mesh_off, mask)
 
 
 def refresh_scene_hierarchy(mem: Memory, entity: int, mask: int) -> int:

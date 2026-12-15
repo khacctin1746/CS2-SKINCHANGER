@@ -483,6 +483,17 @@ class InventoryLoadout:
             return
 
         now = time.time()
+        # Rời trận / signon rơi về 0: CreateEconItem trên map đang unload = crash
+        # (log 193654: leave → lobby → inv_inject_timeout → cs2_exit).
+        if now < float(getattr(nerv, "_inv_quiet_until", 0.0) or 0.0):
+            return
+        try:
+            from player_diag import read_signon_quick
+            mem = getattr(nerv, "mem", None)
+            if mem is not None and read_signon_quick(mem) == 0:
+                return
+        except Exception:  # noqa: BLE001
+            pass
         in_match = bool(getattr(nerv, "_in_match", False))
         # Hub: chờ 0.6s inventory sẵn. Trong trận: inject ngay nếu còn pending.
         boot_delay = 0.15 if in_match else 0.6
